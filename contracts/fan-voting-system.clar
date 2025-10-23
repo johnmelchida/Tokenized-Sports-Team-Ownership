@@ -9,6 +9,9 @@
 (define-constant ERR_INSUFFICIENT_TOKENS (err u104))
 (define-constant ERR_PROPOSAL_ACTIVE (err u105))
 (define-constant ERR_INVALID_VOTING_PERIOD (err u106))
+(define-constant ERR_CANNOT_DELEGATE_TO_SELF (err u107))
+(define-constant ERR_NOT_DELEGATED (err u108))
+(define-constant ERR_ALREADY_DELEGATED (err u109))
 
 ;; Contract configuration
 (define-constant CONTRACT_OWNER tx-sender)
@@ -51,6 +54,16 @@
   { balance: uint }
 )
 
+(define-map delegations
+  { delegator: principal }
+  { delegate: principal, active: bool }
+)
+
+(define-map delegation-power
+  { delegate: principal }
+  { total-delegated-tokens: uint, delegator-count: uint }
+)
+
 ;; Read-only functions
 
 (define-read-only (get-proposal (proposal-id uint))
@@ -78,6 +91,31 @@
     min-period: (var-get min-voting-period),
     max-period: (var-get max-voting-period)
   }
+)
+
+(define-read-only (get-delegation (delegator principal))
+  (map-get? delegations { delegator: delegator })
+)
+
+(define-read-only (get-delegation-power (delegate principal))
+  (default-to 
+    { total-delegated-tokens: u0, delegator-count: u0 }
+    (map-get? delegation-power { delegate: delegate })
+  )
+)
+
+(define-read-only (get-voting-power (holder principal))
+  (let
+    (
+      (own-tokens (get-token-balance holder))
+      (delegated-info (get-delegation-power holder))
+      (delegation-status (get-delegation holder))
+    )
+    (if (and (is-some delegation-status) (get active (unwrap-panic delegation-status)))
+      u0
+      (+ own-tokens (get total-delegated-tokens delegated-info))
+    )
+  )
 )
 
 (define-read-only (is-proposal-active (proposal-id uint))
@@ -163,15 +201,15 @@
 (define-public (cast-vote (proposal-id uint) (support bool))
   (let
     (
-      (voter-tokens (get-token-balance tx-sender))
+      (voter-power (get-voting-power tx-sender))
       (existing-vote (get-vote proposal-id tx-sender))
     )
     ;; Verify proposal exists and is active
     (asserts! (is-some (get-proposal proposal-id)) ERR_PROPOSAL_NOT_FOUND)
     (asserts! (is-proposal-active proposal-id) ERR_VOTING_ENDED)
     
-    ;; Verify voter has tokens
-    (asserts! (> voter-tokens u0) ERR_INSUFFICIENT_TOKENS)
+    ;; Verify voter has voting power
+    (asserts! (> voter-power u0) ERR_INSUFFICIENT_TOKENS)
     
     ;; Verify voter hasn't already voted
     (asserts! (is-none existing-vote) ERR_ALREADY_VOTED)
@@ -179,7 +217,7 @@
     ;; Record the vote
     (map-set votes
       { proposal-id: proposal-id, voter: tx-sender }
-      { vote: support, tokens: voter-tokens }
+      { vote: support, tokens: voter-power }
     )
     
     ;; Update proposal vote counts
@@ -189,12 +227,12 @@
           ;; Vote for
           (map-set proposals
             { proposal-id: proposal-id }
-            (merge proposal-data { votes-for: (+ (get votes-for proposal-data) voter-tokens) })
+            (merge proposal-data { votes-for: (+ (get votes-for proposal-data) voter-power) })
           )
           ;; Vote against
           (map-set proposals
             { proposal-id: proposal-id }
-            (merge proposal-data { votes-against: (+ (get votes-against proposal-data) voter-tokens) })
+            (merge proposal-data { votes-against: (+ (get votes-against proposal-data) voter-power) })
           )
         )
       false ;; This shouldn't happen due to earlier check
@@ -207,9 +245,9 @@
         current-stats
           {
             proposals-voted: (+ (get proposals-voted current-stats) u1),
-            total-tokens-used: (+ (get total-tokens-used current-stats) voter-tokens)
+            total-tokens-used: (+ (get total-tokens-used current-stats) voter-power)
           }
-        { proposals-voted: u1, total-tokens-used: voter-tokens }
+        { proposals-voted: u1, total-tokens-used: voter-power }
       )
     )
     
@@ -250,6 +288,65 @@
     (var-set max-voting-period max-period)
     
     (ok { min-period: min-period, max-period: max-period })
+  )
+)
+
+(define-public (delegate-voting-power (delegate principal))
+  (let
+    (
+      (delegator-tokens (get-token-balance tx-sender))
+      (existing-delegation (get-delegation tx-sender))
+      (current-delegate-power (get-delegation-power delegate))
+    )
+    (asserts! (not (is-eq tx-sender delegate)) ERR_CANNOT_DELEGATE_TO_SELF)
+    (asserts! (> delegator-tokens u0) ERR_INSUFFICIENT_TOKENS)
+    (asserts! (is-none existing-delegation) ERR_ALREADY_DELEGATED)
+    
+    (map-set delegations
+      { delegator: tx-sender }
+      { delegate: delegate, active: true }
+    )
+    
+    (map-set delegation-power
+      { delegate: delegate }
+      {
+        total-delegated-tokens: (+ (get total-delegated-tokens current-delegate-power) delegator-tokens),
+        delegator-count: (+ (get delegator-count current-delegate-power) u1)
+      }
+    )
+    
+    (ok { delegate: delegate, tokens-delegated: delegator-tokens })
+  )
+)
+
+(define-public (revoke-delegation)
+  (let
+    (
+      (delegator-tokens (get-token-balance tx-sender))
+      (delegation-info (get-delegation tx-sender))
+    )
+    (asserts! (is-some delegation-info) ERR_NOT_DELEGATED)
+    
+    (let
+      (
+        (delegate-principal (get delegate (unwrap-panic delegation-info)))
+        (current-delegate-power (get-delegation-power delegate-principal))
+      )
+      (map-set delegations
+        { delegator: tx-sender }
+        { delegate: delegate-principal, active: false }
+      )
+      
+      (map-set delegation-power
+        { delegate: delegate-principal }
+        {
+          total-delegated-tokens: (- (get total-delegated-tokens current-delegate-power) delegator-tokens),
+          delegator-count: (- (get delegator-count current-delegate-power) u1)
+        }
+      )
+      
+      (ok { revoked-from: delegate-principal, tokens-returned: delegator-tokens })
+    )
   )
 )
 
